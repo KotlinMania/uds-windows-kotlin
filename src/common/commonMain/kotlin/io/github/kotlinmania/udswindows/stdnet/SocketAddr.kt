@@ -1,75 +1,16 @@
+@file:OptIn(ExperimentalUnsignedTypes::class)
+
 package io.github.kotlinmania.udswindows.stdnet
 
-public const val AF_UNIX: Int = 1
-internal const val SUN_PATH_LENGTH: Int = 108
-internal const val SUN_PATH_OFFSET: Int = 2
+import io.github.kotlinmania.rustlang.core.ffi.cstr.CStr
+import io.github.kotlinmania.rustlang.core.ffi.primitives.CInt
+import io.github.kotlinmania.rustlang.core.mem.AddressableLocal
+import io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts
+import io.github.kotlinmania.rustlang.core.mem.sizeOf
+import io.github.kotlinmania.rustlang.core.ptr.MutPtr
+import io.github.kotlinmania.rustlang.core.result.Result
 
-public class SockaddrUn(
-    public var sunFamily: Int = AF_UNIX,
-    sunPath: ByteArray = ByteArray(SUN_PATH_LENGTH),
-) {
-    public val sunPath: ByteArray = sunPath.copyOf(SUN_PATH_LENGTH)
-
-    override fun equals(other: Any?): Boolean =
-        other is SockaddrUn &&
-            sunFamily == other.sunFamily &&
-            sunPath.contentEquals(other.sunPath)
-
-    override fun hashCode(): Int = 31 * sunFamily + sunPath.contentHashCode()
-
-    override fun toString(): String {
-        val path = decodeSunPath()
-        return "sockaddr_un(sun_family=$sunFamily, sun_path=$path)"
-    }
-
-    private fun decodeSunPath(): String {
-        val end = sunPath.indexOf(0.toByte()).takeIf { it >= 0 } ?: sunPath.size
-        return sunPath.copyOfRange(0, end).decodeToString()
-    }
-}
-
-public typealias sockaddr_un = SockaddrUn
-
-public fun sunPathOffset(addr: SockaddrUn): Int = SUN_PATH_OFFSET
-
-public fun sockaddrUn(path: String): Pair<SockaddrUn, Int> {
-    if (path.contains('\u0000')) {
-        throw IllegalArgumentException("paths may not contain interior null bytes")
-    }
-
-    val bytes = path.encodeToByteArray()
-    if (bytes.size >= SUN_PATH_LENGTH) {
-        throw IllegalArgumentException("path must be shorter than SUN_LEN")
-    }
-
-    val addr = SockaddrUn()
-    addr.sunFamily = AF_UNIX
-
-    for (i in bytes.indices) {
-        addr.sunPath[i] = bytes[i]
-    }
-
-    var len = sunPathOffset(addr) + bytes.size
-    val firstByte = bytes.firstOrNull()
-    if (firstByte != null && firstByte != 0.toByte()) {
-        len += 1
-    }
-
-    return Pair(addr, len)
-}
-
-internal class WindowsSocketException(
-    public val rawOsError: Int,
-    message: String = "Windows socket error: $rawOsError",
-) : RuntimeException(message)
-
-public data class SocketError(
-    val rawOsError: Int,
-    val message: String = "Windows socket error: $rawOsError",
-)
-
-internal fun lastError(code: Int = -1): WindowsSocketException =
-    WindowsSocketException(code, "Windows socket error: $code")
+public fun lastError(): IoError = IoError.fromRawOsError(wsaGetLastError())
 
 public interface IsMinusOne {
     public fun isMinusOne(): Boolean
@@ -83,154 +24,206 @@ public fun Int.isMinusOne(): Boolean = this == -1
 
 public fun Long.isMinusOne(): Boolean = this == -1L
 
-public fun cvt(t: Byte): Byte {
+public fun <T : IsMinusOne> cvt(t: T): IoResult<T> =
     if (t.isMinusOne()) {
-        throw lastError(t.toInt())
+        Result.Err(lastError())
     } else {
-        return t
+        Result.Ok(t)
     }
-}
 
-public fun cvt(t: Short): Short {
+public fun cvt(t: Byte): IoResult<Byte> =
     if (t.isMinusOne()) {
-        throw lastError(t.toInt())
+        Result.Err(lastError())
     } else {
-        return t
+        Result.Ok(t)
     }
-}
 
-public fun cvt(t: Int): Int {
+public fun cvt(t: Short): IoResult<Short> =
     if (t.isMinusOne()) {
-        throw lastError(t)
+        Result.Err(lastError())
     } else {
-        return t
+        Result.Ok(t)
     }
-}
 
-public fun cvt(t: Long): Long {
+public fun cvt(t: Int): IoResult<Int> =
     if (t.isMinusOne()) {
-        throw lastError(t.toInt())
+        Result.Err(lastError())
     } else {
-        return t
+        Result.Ok(t)
     }
-}
+
+public fun cvt(t: Long): IoResult<Long> =
+    if (t.isMinusOne()) {
+        Result.Err(lastError())
+    } else {
+        Result.Ok(t)
+    }
 
 public sealed class AddressKind {
     public data object Unnamed : AddressKind()
 
     public data class Pathname(
-        public val path: String,
+        public val value: Path,
     ) : AddressKind()
 
-    public class Abstract(
-        name: ByteArray,
-    ) : AddressKind() {
-        public val name: ByteArray = name.copyOf()
-
-        override fun equals(other: Any?): Boolean = other is Abstract && name.contentEquals(other.name)
-
-        override fun hashCode(): Int = name.contentHashCode()
-    }
+    public data class Abstract(
+        public val value: List<UByte>,
+    ) : AddressKind()
 }
 
-public class SocketAddr internal constructor(
-    internal val addr: SockaddrUn,
-    internal val len: Int,
+/**
+ * An address associated with a Unix socket.
+ */
+public open class SocketAddr(
+    public val addr: SockaddrUn,
+    public val len: CInt,
 ) {
-    public fun isUnnamed(): Boolean = address() is AddressKind.Unnamed
+    public open fun clone(): SocketAddr = SocketAddr(addr.clone(), len)
 
-    public fun asPathname(): String? {
-        val kind = address()
-        return if (kind is AddressKind.Pathname) {
-            kind.path
+    /**
+     * Returns true if and only if the address is unnamed.
+     */
+    public open fun isUnnamed(): Boolean = address() is AddressKind.Unnamed
+
+    /**
+     * Returns the contents of this address if it is a `pathname` address.
+     */
+    public open fun asPathname(): Path? =
+        when (val kind = address()) {
+            is AddressKind.Pathname -> kind.value
+            else -> null
+        }
+
+    internal open fun address(): AddressKind {
+        val offset = sunPathOffset(addr)
+        val pathLen = (len - offset).coerceAtLeast(0).coerceAtMost(addr.sunPath.size)
+        val pathBytes = List(addr.sunPath.size) { idx -> addr.sunPath[idx].toUByte() }
+        return if (pathLen == 0 || addr.sunPath[0] == 0.toByte()) {
+            AddressKind.Unnamed
         } else {
-            null
+            val slice = pathBytes.subList(0, pathLen)
+            val pathname =
+                when (val withNul = CStr.fromBytesWithNul(slice)) {
+                    is Result.Ok<*, *> -> withNul.okValue()
+                    is Result.Err<*, *> -> CStr.fromBytesWithNulUnchecked(slice)
+                }
+            AddressKind.Pathname(Path.new(pathname.toStr().unwrap()))
         }
     }
 
-    public fun address(): AddressKind {
-        val pathLen = len - sunPathOffset(addr)
-        val path = addr.sunPath
-
-        if (pathLen <= 0) {
-            return AddressKind.Unnamed
-        } else if (addr.sunPath.isNotEmpty() && addr.sunPath[0] == 0.toByte()) {
-            return AddressKind.Abstract(path.copyOfRange(1, pathLen))
-        } else {
-            val nul = path.indexOf(0.toByte())
-            val end = if (nul in 0 until pathLen) nul else pathLen.coerceIn(0, path.size)
-            val pathname = path.copyOfRange(0, end).decodeToString()
-            return AddressKind.Pathname(pathname)
+    public open fun fmt(fmt: StringBuilder) {
+        when (val kind = address()) {
+            AddressKind.Unnamed -> fmt.append("(unnamed)")
+            is AddressKind.Abstract -> fmt.append("${AsciiEscaped(kind.value)} (abstract)")
+            is AddressKind.Pathname -> fmt.append("${kind.value} (pathname)")
         }
     }
 
-    override fun equals(other: Any?): Boolean {
-        if (other !is SocketAddr) return false
-        if (len != other.len) return false
-        if (addr.sunFamily != other.addr.sunFamily) return false
+    public open fun eq(other: SocketAddr): Boolean {
+        if (len != other.len || addr.sunFamily != other.addr.sunFamily) {
+            return false
+        }
         return addr.sunPath.contentEquals(other.addr.sunPath)
     }
 
-    override fun hashCode(): Int = 31 * len + addr.hashCode()
+    public override fun equals(other: Any?): Boolean = other is SocketAddr && eq(other)
 
-    override fun toString(): String =
-        when (val kind = address()) {
-            AddressKind.Unnamed -> "(unnamed)"
-            is AddressKind.Abstract -> "${AsciiEscaped(kind.name)} (abstract)"
-            is AddressKind.Pathname -> "\"${kind.path}\" (pathname)"
-        }
+    public override fun hashCode(): Int = 31 * addr.hashCode() + len
+
+    public override fun toString(): String {
+        val sb = StringBuilder()
+        fmt(sb)
+        return sb.toString()
+    }
 
     public companion object {
-        public fun new(f: (SockaddrUn, IntArray) -> Int): SocketAddr {
-            val addr = SockaddrUn()
-            val len = intArrayOf(SUN_PATH_LENGTH)
-            cvt(f(addr, len))
-            return fromParts(addr, len[0])
+        internal fun new(f: (MutPtr, MutPtr) -> CInt): IoResult<SocketAddr> {
+            val addrLocal = AddressableLocal(SockaddrUn(), SockaddrUn.LAYOUT)
+            val lenLocal = AddressableLocal(sizeOf(SockaddrUn.LAYOUT), PrimitiveLayouts.I32)
+            val rc = f(addrLocal.asMutPtr(), lenLocal.asMutPtr())
+            when (val checkRes = cvt(rc)) {
+                is Result.Ok<*, *> -> checkRes.okValue()
+                is Result.Err<*, *> -> return Result.Err(checkRes.errValue())
+            }
+            val outAddr by addrLocal
+            val outLen by lenLocal
+            return fromParts(outAddr, outLen)
         }
 
-        public fun fromParts(addr: SockaddrUn, len: Int): SocketAddr {
-            var actualLen = len
-            if (actualLen == 0) {
-                actualLen = sunPathOffset(addr)
+        internal fun fromParts(
+            addr: SockaddrUn,
+            len: CInt,
+        ): IoResult<SocketAddr> {
+            var resolvedLen = len
+            if (resolvedLen == 0) {
+                resolvedLen = sunPathOffset(addr)
             } else if (addr.sunFamily != AF_UNIX) {
-                throw IllegalArgumentException("file descriptor did not correspond to a Unix socket")
+                return Result.Err(
+                    IoError.new(
+                        ErrorKind.InvalidInput,
+                        "file descriptor did not correspond to a Unix socket",
+                    ),
+                )
             }
-
-            return SocketAddr(addr, actualLen)
+            return Result.Ok(SocketAddr(addr.clone(), resolvedLen))
         }
     }
 }
 
-public fun fromSockaddrUn(addr: SockaddrUn, len: Int): SocketAddr = SocketAddr.fromParts(addr, len)
+public fun fromSockaddrUn(
+    addr: SockaddrUn,
+    len: CInt,
+): IoResult<SocketAddr> = SocketAddr.fromParts(addr, len)
 
-public fun fromPath(path: String): SocketAddr {
-    val pair = sockaddrUn(path)
-    return SocketAddr.fromParts(pair.first, pair.second)
-}
-
-internal class AsciiEscaped(
-    private val bytes: ByteArray,
-) {
-    override fun toString(): String =
-        buildString {
-            append('"')
-            for (byte in bytes) {
-                append(byte.asciiEscapeDefault())
-            }
-            append('"')
+public fun fromPath(path: Path): IoResult<SocketAddr> {
+    val (addr, len) =
+        when (val res = sockaddrUn(path)) {
+            is Result.Ok<*, *> -> res.okValue()
+            is Result.Err<*, *> -> return Result.Err(res.errValue())
         }
+    return SocketAddr.fromParts(addr, len)
 }
 
-private fun Byte.asciiEscapeDefault(): String {
-    val value = toInt() and 0xff
-    return when (value) {
-        0x09 -> "\\t"
-        0x0a -> "\\n"
-        0x0d -> "\\r"
-        0x22 -> "\\\""
-        0x27 -> "\\'"
-        0x5c -> "\\\\"
-        in 0x20..0x7e -> value.toChar().toString()
-        else -> "\\x" + value.toString(16).padStart(2, '0')
+public fun fromPath(path: String): IoResult<SocketAddr> = fromPath(Path.new(path))
+
+public open class AsciiEscaped(
+    public val value: List<UByte>,
+) {
+    public open fun fmt(fmt: StringBuilder) {
+        fmt.append('"')
+        for (byte in value) {
+            appendAsciiEscapeDefault(fmt, byte)
+        }
+        fmt.append('"')
+    }
+
+    public override fun toString(): String {
+        val sb = StringBuilder()
+        fmt(sb)
+        return sb.toString()
+    }
+
+    public companion object {
+        private const val HEX_DIGITS: String = "0123456789abcdef"
+
+        internal fun appendAsciiEscapeDefault(
+            out: StringBuilder,
+            byte: UByte,
+        ) {
+            when (val b = byte.toInt() and 0xFF) {
+                '\t'.code -> out.append("\\t")
+                '\r'.code -> out.append("\\r")
+                '\n'.code -> out.append("\\n")
+                '\\'.code -> out.append("\\\\")
+                '\''.code -> out.append("\\'")
+                '"'.code -> out.append("\\\"")
+                in 0x20..0x7E -> out.append(b.toChar())
+                else -> {
+                    out.append("\\x")
+                    out.append(HEX_DIGITS[(b ushr 4) and 0x0F])
+                    out.append(HEX_DIGITS[b and 0x0F])
+                }
+            }
+        }
     }
 }
