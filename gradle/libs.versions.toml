@@ -4,7 +4,7 @@ coroutines = "1.11.0"
 serialization = "1.13.0"
 datetime = "0.8.0"
 collectionsImmutable = "0.5.2"
-androidKmp = "9.5.2"
+androidKmp = "9.5.3"
 detekt = "2.0.0-alpha.6"
 ktlint = "14.2.0"
 ktlintEngine = "1.8.0"
@@ -47,6 +47,11 @@ uds-windows-commonMain = [
   "collections-immutable",
   "winapi-kotlin",
   "tempfile-kotlin",
+  "rust-lang-kotlin",
+]
+uds-windows-commonMainApi = [
+  "rust-lang-kotlin",
+  "winapi-kotlin",
 ]
 rust-lang-commonMain = [
   "rust-lang-kotlin",
