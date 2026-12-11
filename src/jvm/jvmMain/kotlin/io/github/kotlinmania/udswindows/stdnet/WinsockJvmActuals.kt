@@ -39,19 +39,37 @@ private object WinsockJniLoader {
                 "macos" -> "libffi_jni.dylib"
                 else -> "libffi_jni.so"
             }
+        val wantDebug =
+            System.getenv("KOTLINMANIA_FFI_DEBUG")?.lowercase() in setOf("1", "true", "yes") ||
+                System.getProperty("kotlinmania.ffi.debug", "").lowercase() in setOf("1", "true", "yes")
         val pathSep = System.getProperty("path.separator", ":")
         val libPathProp = System.getProperty("java.library.path", "")
         for (dirEntry in libPathProp.split(pathSep)) {
             if (dirEntry.isEmpty()) continue
-            val candidate = File(dirEntry, libFileName)
-            if (candidate.isFile) {
-                System.load(candidate.absolutePath)
-                return
+            val candidates =
+                if (wantDebug) {
+                    listOf(File(dirEntry, "debug/$libFileName"), File(dirEntry, libFileName))
+                } else {
+                    listOf(File(dirEntry, libFileName))
+                }
+            for (candidate in candidates) {
+                if (candidate.isFile) {
+                    System.load(candidate.absolutePath)
+                    return
+                }
             }
         }
-        val resourcePath = "io/github/kotlinmania/udswindows/native/$hostPlatform-$hostArch/$libFileName"
-        val stream = WinsockJniLoader::class.java.classLoader?.getResourceAsStream(resourcePath)
-        if (stream != null) {
+        val resourcePaths =
+            if (wantDebug) {
+                listOf(
+                    "io/github/kotlinmania/udswindows/native/$hostPlatform-$hostArch/debug/$libFileName",
+                    "io/github/kotlinmania/udswindows/native/$hostPlatform-$hostArch/$libFileName",
+                )
+            } else {
+                listOf("io/github/kotlinmania/udswindows/native/$hostPlatform-$hostArch/$libFileName")
+            }
+        for (resourcePath in resourcePaths) {
+            val stream = WinsockJniLoader::class.java.classLoader?.getResourceAsStream(resourcePath) ?: continue
             val suffix = "." + libFileName.substringAfterLast('.')
             val extracted = Files.createTempFile("udswindows_ffi_jni-", suffix).toFile()
             extracted.deleteOnExit()
